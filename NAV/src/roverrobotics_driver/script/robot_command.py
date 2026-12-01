@@ -15,11 +15,12 @@ class NavCommandNode(Node):
         # Define your named locations (x, y, z_orientation, w_orientation)
         self.locations = {
             'origin': (0.0, 0.0, 0.0, 1.0),
-            'top right' : (8.3 9.3 0 0),
-            'middle right' : (6.6 -1.58 0 0),
-            'bottom right' : (5.3 -7.44 0 0),
-            'top left' : (-10.6 4.98 0 0),
-            'bottom left' : (-6.73 -4.07 0 0),
+            'top right' : (8.3, 9.3, 0.0, 0.0),
+            'middle right' : (6.6, -1.58, 0.0, 0.0),
+            'bottom right' : (5.3, -7.44, 0.0, 0.0),
+            'top left' : (-8.2, 8.4, 0.0, 0.0),
+            'bottom left' : (-6.73, -4.07, 0.0, 0.0),
+            'line valid' : (8.0, 0.0, 0.0, 0.0),
         }
 
         # Subscribe to your custom command topic

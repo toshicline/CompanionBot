@@ -208,9 +208,9 @@ controller_server:
         consider_footprint: false
         collision_cost: 10000.0
         collision_margin_distance: 0.1
-        near_goal_distance: 0.5
-        inflation_radius: 0.55 # (only in Humble)
-        cost_scaling_factor: 10.0 # (only in Humble)
+        near_goal_distance: 0.3
+        inflation_radius: 0.35 # (only in Humble)
+        cost_scaling_factor: 3.0 # (only in Humble)
       PathAlignCritic:
         enabled: true
         cost_power: 1
@@ -309,7 +309,7 @@ global_costmap:
         scan:
           topic: /scan
           max_obstacle_height: 2.0
-          clearing: false
+          clearing: true
           marking: True
           data_type: "LaserScan"
           raytrace_max_range: 3.0
