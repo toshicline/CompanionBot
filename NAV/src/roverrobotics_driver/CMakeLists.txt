@@ -66,6 +66,7 @@ ament_target_dependencies(roverrobotics_driver
 
 install(PROGRAMS
   script/robot_command.py
+  script/person_follower_bridge.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
