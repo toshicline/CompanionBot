@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "bms_can.h"
 #include "hardware_fault_detection.h"
 #include "motor_control.h"
 #include "robot_config.h"
@@ -29,17 +30,19 @@ bool parseFiniteFloat(char *text, float &value) {
 
 void printHelp(Stream &port) {
     port.println("Commands:");
-    port.println("  move <distance_m> <angle_deg>");
-    port.println("  test <left_speed_mps> <right_speed_mps>");
+    port.println("  move <distance_ft> <angle_deg> <speed_ftps> [wait_s]");
+    port.println("  test <left_speed_ftps> <right_speed_ftps>");
     port.println("  status");
+    port.println("  battery");
     port.println("  stop");
     port.println("  help");
     port.println("Positive angle turns left (counter-clockwise).");
-    port.println("Use 'test 0 0' to ramp test speeds down; 'stop' stops immediately.");
+    port.println("Use 'test 0 0' to command both test motors to zero; 'stop' stops immediately.");
 }
 
 void printStatus(Stream &port) {
     const MotorControlStatus status = mcGetStatus();
+    const BmsStatus battery = bmsGetStatus();
     const uint32_t now = millis();
     if (!status.leftHasStatus || !status.rightHasStatus ||
         now - status.leftLastStatusMs > TELEMETRY_TIMEOUT_MS ||
@@ -49,9 +52,20 @@ void printStatus(Stream &port) {
     }
 
     port.print("STATUS,");
-    port.print(status.odometryDistanceM, 3);
+    port.print(status.odometryDistanceM / METERS_PER_FOOT, 3);
     port.print(',');
-    port.println(status.odometryAngleDeg, 2);
+    port.print(status.odometryAngleDeg, 2);
+    if (battery.hasBatteryStatus) {
+        port.print(',');
+        port.print(battery.stateOfChargePct);
+        port.print(',');
+        port.print(battery.batteryVoltageV, 1);
+        port.print(',');
+        port.print(battery.batteryCurrentA, 1);
+    } else {
+        port.print(",-1,-1,-1");
+    }
+    port.println();
 }
 
 void handleCommand(Stream &port, char *line) {
@@ -65,49 +79,83 @@ void handleCommand(Stream &port, char *line) {
         printHelp(port);
     } else if (strcmp(command, "status") == 0) {
         printStatus(port);
+    } else if (strcmp(command, "battery") == 0 || strcmp(command, "bms") == 0) {
+        bmsPrintTelemetry(port);
     } else if (strcmp(command, "stop") == 0) {
         mcStop("terminal command");
     } else if (strcmp(command, "test") == 0) {
         char *leftSpeedText = strtok_r(nullptr, " \t", &context);
         char *rightSpeedText = strtok_r(nullptr, " \t", &context);
         char *extra = strtok_r(nullptr, " \t", &context);
-        float leftSpeedMps = 0.0f;
-        float rightSpeedMps = 0.0f;
+        float leftSpeedFtps = 0.0f;
+        float rightSpeedFtps = 0.0f;
         if (leftSpeedText == nullptr || rightSpeedText == nullptr ||
             extra != nullptr ||
-            !parseFiniteFloat(leftSpeedText, leftSpeedMps) ||
-            !parseFiniteFloat(rightSpeedText, rightSpeedMps)) {
-            port.println("ERR,usage_test,left_speed_mps,right_speed_mps");
+            !parseFiniteFloat(leftSpeedText, leftSpeedFtps) ||
+            !parseFiniteFloat(rightSpeedText, rightSpeedFtps)) {
+            port.println("ERR,usage_test,left_speed_ftps,right_speed_ftps");
             return;
         }
-        if (fabsf(leftSpeedMps) > MAX_WHEEL_SPEED_MPS ||
-            fabsf(rightSpeedMps) > MAX_WHEEL_SPEED_MPS) {
+        if (fabsf(leftSpeedFtps) > MAX_WHEEL_SPEED_FPS ||
+            fabsf(rightSpeedFtps) > MAX_WHEEL_SPEED_FPS) {
             port.println("ERR,test_speed_exceeds_limit");
             return;
         }
         if (hfdCanStartMove(mcGetStatus(), millis())) {
-            mcSetWheelSpeeds(leftSpeedMps, rightSpeedMps);
+            mcSetWheelSpeeds(leftSpeedFtps * METERS_PER_FOOT,
+                             rightSpeedFtps * METERS_PER_FOOT);
         }
     } else if (strcmp(command, "move") == 0) {
-        char *distanceText = strtok_r(nullptr, " \t", &context);
+        char *distanceFtText = strtok_r(nullptr, " \t", &context);
         char *angleText = strtok_r(nullptr, " \t", &context);
+        char *speedText = strtok_r(nullptr, " \t", &context);
+        char *waitText = strtok_r(nullptr, " \t", &context);
         char *extra = strtok_r(nullptr, " \t", &context);
-        float distanceM = 0.0f;
+        float distanceFt = 0.0f;
         float angleDeg = 0.0f;
-        if (distanceText == nullptr || angleText == nullptr || extra != nullptr ||
-            !parseFiniteFloat(distanceText, distanceM) ||
-            !parseFiniteFloat(angleText, angleDeg)) {
-            port.println("ERR,usage_move,distance_m,angle_deg");
+        float speedFtps = 0.0f;
+        float waitSeconds = 0.0f;
+        if (distanceFtText == nullptr || angleText == nullptr ||
+            speedText == nullptr ||
+            (waitText != nullptr && !parseFiniteFloat(waitText, waitSeconds)) ||
+            extra != nullptr ||
+            !parseFiniteFloat(distanceFtText, distanceFt) ||
+            !parseFiniteFloat(angleText, angleDeg) ||
+            !parseFiniteFloat(speedText, speedFtps)) {
+            port.println("ERR,usage_move,distance_ft,angle_deg,speed_ftps,[wait_s]");
             return;
         }
-        if (fabsf(distanceM) > MAX_DISTANCE_M ||
+        if (waitSeconds < 0.0f || waitSeconds > 300.0f) {
+            port.println("ERR,move_wait_exceeds_limit");
+            return;
+        }
+        if (fabsf(speedFtps) <= 0.0f ||
+            speedFtps > MAX_WHEEL_SPEED_FPS ||
+            fabsf(distanceFt) > MAX_DISTANCE_FT ||
             fabsf(angleDeg) > MAX_ANGLE_DEG) {
             port.println("ERR,move_exceeds_limit");
             return;
         }
-        if (hfdCanStartMove(mcGetStatus(), millis())) {
-            mcBeginMove(distanceM, angleDeg);
+        if (!hfdCanStartMove(mcGetStatus(), millis())) {
+            return;
         }
+        if (waitSeconds > 0.0f) {
+            if (!mcQueueMove(distanceFt, angleDeg, speedFtps, waitSeconds)) {
+                port.println("ERR,move_queued");
+            } else {
+                port.print("QUEUED_MOVE,");
+                port.print(distanceFt, 3);
+                port.print(',');
+                port.print(angleDeg, 2);
+                port.print(',');
+                port.print(speedFtps, 2);
+                port.print(',');
+                port.print(waitSeconds, 2);
+                port.println();
+            }
+            return;
+        }
+        mcBeginMove(distanceFt, angleDeg, speedFtps);
     } else {
         port.println("ERR,unknown_command");
     }
@@ -146,7 +194,7 @@ void loop() {
         printHelp(Serial);
         serialConnectionReported = true;
     }
-
+    mcProcessCanMessages();
     mcProcessCanMessages();
     readSerialInput(Serial, serialLine, serialLineLength);
     readSerialInput(Serial1, uartLine, uartLineLength);
@@ -157,5 +205,11 @@ void loop() {
         mcStop(fault);
     } else {
         mcUpdate();
+    }
+
+    static uint32_t lastBatteryTelemetryMs = 0;
+    if (millis() - lastBatteryTelemetryMs >= 1000U) {
+        lastBatteryTelemetryMs = millis();
+        bmsPrintTelemetry(Serial1);
     }
 }

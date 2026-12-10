@@ -17,7 +17,9 @@ struct MotorControlStatus {
 
 void mcBegin();
 void mcProcessCanMessages();
-void mcBeginMove(float distanceM, float angleDeg);
+void mcBeginMove(float distanceFt, float angleDeg, float speedFtps);
+bool mcQueueMove(float distanceFt, float angleDeg, float speedFtps,
+                 float waitSeconds);
 bool mcSetWheelSpeeds(float leftSpeedMps, float rightSpeedMps);
 void mcUpdate();
 void mcStop(const char *reason);

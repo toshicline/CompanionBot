@@ -4,16 +4,16 @@ PlatformIO firmware for terminal-driven differential-drive motion using a Dual F
 
 ## Project layout
 
-The PlatformIO project files (`platformio.ini`, `.vscode`, and `.pio`) are in this folder.
-
-- `motor_control.cpp` owns VESC CAN communication and wheel motion control.
+- `motor_control.cpp` VESC CAN communication and wheel motion control.
+- `bms_can.cpp` JK-B1A8S-10P-HC BMS CAN receiver and telemetry decoding.
 - `hardware_fault_detection.cpp` checks for fresh motor telemetry before motion and stops active motion if telemetry or the motion deadline times out.
 - `main.cpp` handles serial commands and calls both modules.
 
 ## Terminal commands
 
-- `move <distance_m> <angle_deg>`
-- `test <left_speed_mps> <right_speed_mps>`
-- `status`
+- `move <distance_ft> <angle_deg> <speed_ftps> [wait_s]`
+- `test <left_speed_ftps> <right_speed_ftps>`
+- `status [odometry distance (ft), odometry angle, charge, voltage, current]`
+- `battery [charge, voltage, current, cell temp]`
 - `stop`
 - `help`
