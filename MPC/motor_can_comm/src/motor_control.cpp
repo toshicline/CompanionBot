@@ -2,6 +2,7 @@
 #include <FlexCAN_T4.h>
 #include <cmath>
 
+#include "bms_can.h"
 #include "motor_control.h"
 #include "robot_config.h"
 
@@ -12,7 +13,7 @@ constexpr uint8_t CAN_PACKET_STATUS = 9;
 constexpr uint32_t CAN_BAUD_RATE = 500000;
 constexpr uint32_t MOTION_TIMEOUT_MARGIN_MS = 5000;
 constexpr float MOTION_TIMEOUT_FACTOR = 3.0f;
-constexpr float STOP_SPEED_TOLERANCE_MPS = 0.02f;
+constexpr float MAX_MOVE_WAIT_SECONDS = 300.0f;
 
 static_assert(LEFT_VESC_CAN_ID != RIGHT_VESC_CAN_ID,
               "The left and right VESC CAN IDs must be different.");
@@ -25,36 +26,51 @@ struct WheelState {
     float targetDistanceM = 0.0f;
     float measuredDistanceM = 0.0f;
     float measuredErpm = 0.0f;
-    float commandedSpeedMps = 0.0f;
     float odometryDistanceM = 0.0f;
     uint32_t lastStatusMs = 0;
     bool hasStatus = false;
     bool complete = false;
 };
 
+enum class MoveStage {
+    None,
+    Pivot,
+    Drive,
+};
+
 WheelState leftWheel{LEFT_VESC_CAN_ID, LEFT_MOTOR_DIRECTION};
 WheelState rightWheel{RIGHT_VESC_CAN_ID, RIGHT_MOTOR_DIRECTION};
 bool motionActive = false;
+MoveStage moveStage = MoveStage::None;
+float moveDistanceM = 0.0f;
 uint32_t lastCommandMs = 0;
-uint32_t lastControlUpdateMs = 0;
 uint32_t motionStartMs = 0;
 uint32_t motionTimeoutMs = 0;
 bool manualControlActive = false;
 float manualLeftSpeedMps = 0.0f;
 float manualRightSpeedMps = 0.0f;
-float movePathDistanceM = 0.0f;
-float movePathCommandedSpeedMps = 0.0f;
+float moveSpeedMps = 0.0f;
+
+struct QueuedMove {
+    bool active = false;
+    uint32_t queuedAtMs = 0;
+    uint32_t waitMs = 0;
+    float distanceFt = 0.0f;
+    float angleDeg = 0.0f;
+    float speedFtps = 0.0f;
+};
+
+QueuedMove pendingMove{};
 
 float motorErpmFromWheelSpeed(float wheelSpeedMps) {
     const float wheelRpm = wheelSpeedMps / WHEEL_CIRCUMFERENCE_M * 60.0f;
-    return wheelRpm * MOTOR_POLE_PAIRS * GEAR_RATIO;
+    return wheelRpm * ERPM_PER_WHEEL_RPM;
 }
 
 void sendRpmCommand(const WheelState &wheel, float wheelErpm) {
     const int32_t motorErpm = static_cast<int32_t>(
         lroundf(wheelErpm * static_cast<float>(wheel.direction)));
-    const uint32_t canId =
-        (static_cast<uint32_t>(CAN_PACKET_SET_RPM) << 8) | wheel.canId;
+    const uint32_t canId = (static_cast<uint32_t>(CAN_PACKET_SET_RPM) << 8) | wheel.canId;
 
     CAN_message_t message;
     message.id = canId;
@@ -73,51 +89,30 @@ float remainingDistance(const WheelState &wheel) {
     return wheel.targetDistanceM - wheel.measuredDistanceM;
 }
 
-float slewSpeed(float &currentSpeed, float targetSpeed, float elapsedSeconds) {
-    const bool reversing = currentSpeed * targetSpeed < 0.0f;
-    const float effectiveTarget = reversing ? 0.0f : targetSpeed;
-    const bool accelerating = fabsf(effectiveTarget) > fabsf(currentSpeed);
-    const float rate = accelerating ? MAX_WHEEL_ACCEL_MPS2 : MAX_WHEEL_DECEL_MPS2;
-    const float maxChange = rate * elapsedSeconds;
-    const float difference = effectiveTarget - currentSpeed;
-    currentSpeed += fmaxf(-maxChange, fminf(maxChange, difference));
-    return currentSpeed;
-}
-
-float remainingMovePathM() {
-    float remaining = 0.0f;
-    const WheelState *wheels[] = {&leftWheel, &rightWheel};
-    for (const WheelState *wheel : wheels) {
-        if (movePathDistanceM > 0.0f) {
-            const float ratio = wheel->targetDistanceM / movePathDistanceM;
-            if (fabsf(ratio) > 0.0001f) {
-                const float wheelPathRemaining =
-                    remainingDistance(*wheel) / ratio;
-                if (wheelPathRemaining > remaining) {
-                    remaining = wheelPathRemaining;
-                }
-            }
-        }
-    }
-    return remaining;
-}
-
 float moveWheelSpeedTarget(const WheelState &wheel) {
-    const float ratio = wheel.targetDistanceM / movePathDistanceM;
-    if (fabsf(ratio) <= 0.0001f) {
+    const float error = remainingDistance(wheel);
+    if (fabsf(error) <= POSITION_TOLERANCE_M) {
         return 0.0f;
     }
-    const float error = remainingDistance(wheel);
-    if (error * wheel.targetDistanceM < 0.0f) {
-        const float correction =
-            fminf(MAX_WHEEL_SPEED_MPS, sqrtf(2.0f * MAX_WHEEL_DECEL_MPS2 * fabsf(error)));
-        return error < 0.0f ? -correction : correction;
-    }
-    return ratio * movePathCommandedSpeedMps;
+    const float stoppingSpeed =
+        sqrtf(2.0f * MAX_WHEEL_DECEL_MPS2 * fabsf(error));
+    const float speed = fminf(moveSpeedMps, stoppingSpeed);
+    return error < 0.0f ? -speed : speed;
 }
 
 bool wheelReachedTarget(const WheelState &wheel) {
-    return fabsf(remainingDistance(wheel)) <= POSITION_TOLERANCE_M && fabsf(wheel.commandedSpeedMps) <= STOP_SPEED_TOLERANCE_MPS;
+    const float error = remainingDistance(wheel);
+    return fabsf(error) <= POSITION_TOLERANCE_M ||
+           error * wheel.targetDistanceM <= 0.0f;
+}
+
+void configureMoveTargets(float leftTargetM, float rightTargetM) {
+    leftWheel.targetDistanceM = leftTargetM;
+    rightWheel.targetDistanceM = rightTargetM;
+    leftWheel.measuredDistanceM = 0.0f;
+    rightWheel.measuredDistanceM = 0.0f;
+    leftWheel.complete = fabsf(leftTargetM) <= POSITION_TOLERANCE_M;
+    rightWheel.complete = fabsf(rightTargetM) <= POSITION_TOLERANCE_M;
 }
 
 void processStatusFrame(const CAN_message_t &message) {
@@ -152,7 +147,7 @@ void processStatusFrame(const CAN_message_t &message) {
         const uint32_t elapsedMs = now - wheel->lastStatusMs;
         if (elapsedMs <= TELEMETRY_TIMEOUT_MS) {
             const float wheelRpm =
-                wheel->measuredErpm / (MOTOR_POLE_PAIRS * GEAR_RATIO);
+                wheel->measuredErpm / ERPM_PER_WHEEL_RPM;
             const float traveledM =
                 wheelRpm * (WHEEL_CIRCUMFERENCE_M / 60.0f) *
                 (static_cast<float>(elapsedMs) / 1000.0f);
@@ -170,62 +165,90 @@ void processStatusFrame(const CAN_message_t &message) {
 
 }
 
-void mcBeginMove(float distanceM, float angleDeg) {
+bool mcQueueMove(float distanceFt, float angleDeg, float speedFtps,
+                 float waitSeconds) {
+    if (!isfinite(distanceFt) || !isfinite(angleDeg) ||
+        !isfinite(speedFtps) || speedFtps <= 0.0f ||
+        speedFtps > MAX_WHEEL_SPEED_FPS || !isfinite(waitSeconds) ||
+        waitSeconds < 0.0f ||
+        waitSeconds > MAX_MOVE_WAIT_SECONDS) {
+        return false;
+    }
+    if (motionActive || manualControlActive || pendingMove.active) {
+        return false;
+    }
+    pendingMove.active = true;
+    pendingMove.queuedAtMs = millis();
+    pendingMove.waitMs = static_cast<uint32_t>(waitSeconds * 1000.0f);
+    pendingMove.distanceFt = distanceFt;
+    pendingMove.angleDeg = angleDeg;
+    pendingMove.speedFtps = speedFtps;
+    return true;
+}
+
+void mcBeginMove(float distanceFt, float angleDeg, float speedFtps) {
     const uint32_t now = millis();
+    const float distanceM = distanceFt * METERS_PER_FOOT;
     const float angleRad = angleDeg * PI / 180.0f;
-    leftWheel.targetDistanceM = distanceM - angleRad * TRACK_WIDTH_M * 0.5f;
-    rightWheel.targetDistanceM = distanceM + angleRad * TRACK_WIDTH_M * 0.5f;
-    
-    movePathDistanceM = fmaxf(fabsf(leftWheel.targetDistanceM), fabsf(rightWheel.targetDistanceM));
-    movePathCommandedSpeedMps = 0.0f;
-    
-    leftWheel.measuredDistanceM = 0.0f;
-    rightWheel.measuredDistanceM = 0.0f;
-    leftWheel.complete = 
-        fabsf(leftWheel.targetDistanceM) <= POSITION_TOLERANCE_M &&
-        fabsf(leftWheel.commandedSpeedMps) <= STOP_SPEED_TOLERANCE_MPS;
-    rightWheel.complete =
-        fabsf(rightWheel.targetDistanceM) <= POSITION_TOLERANCE_M &&
-        fabsf(rightWheel.commandedSpeedMps) <= STOP_SPEED_TOLERANCE_MPS;
-    
+
+    if (fabsf(distanceM) <= POSITION_TOLERANCE_M &&
+        fabsf(angleDeg) <= 0.0001f) {
+        mcStop("requested motion is zero");
+        return;
+    }
+    if (!isfinite(speedFtps) || speedFtps <= 0.0f ||
+        speedFtps > MAX_WHEEL_SPEED_FPS) {
+        Serial.println("Error: move speed must be positive and within the configured limit.");
+        mcStop("invalid move speed");
+        return;
+    }
+
+    leftWheel.odometryDistanceM = 0.0f;
+    rightWheel.odometryDistanceM = 0.0f;
+    moveSpeedMps = speedFtps * METERS_PER_FOOT;
+    moveDistanceM = distanceM;
+    const float pivotWheelDistanceM = angleRad * TRACK_WIDTH_M;
+    const bool pivotRequired =
+        fabsf(pivotWheelDistanceM) > POSITION_TOLERANCE_M;
+    float leftTargetM = distanceM;
+    float rightTargetM = distanceM;
+    if (pivotRequired) {
+        moveStage = MoveStage::Pivot;
+        leftTargetM = angleDeg < 0.0f ? -pivotWheelDistanceM : 0.0f;
+        rightTargetM = angleDeg > 0.0f ? pivotWheelDistanceM : 0.0f;
+    } else {
+        moveStage = MoveStage::Drive;
+    }
+    configureMoveTargets(leftTargetM, rightTargetM);
+
     motionActive = !leftWheel.complete || !rightWheel.complete;
     manualControlActive = false;
     manualLeftSpeedMps = 0.0f;
     manualRightSpeedMps = 0.0f;
     lastCommandMs = 0;
-    lastControlUpdateMs = now;
     motionStartMs = now;
 
-    if (movePathDistanceM <= POSITION_TOLERANCE_M) {
-        motionActive = false;
-        manualControlActive = true;
-        manualLeftSpeedMps = 0.0f;
-        manualRightSpeedMps = 0.0f;
-        lastCommandMs = now;
-        lastControlUpdateMs = now;
-        Serial.println("Zero-distance move; ramping wheel speeds down.");
-        return;
-    }
-
     if (!motionActive) {
-        mcStop("requested motion is zero");
+        mcStop("requested motion is within tolerance");
         return;
     }
 
-    Serial.print("Moving. Left target: ");
-    Serial.print(leftWheel.targetDistanceM, 3);
-    Serial.print(" m; right target: ");
-    Serial.print(rightWheel.targetDistanceM, 3);
-    Serial.println(" m.");
-    const float longestWheelTravel = movePathDistanceM;
-    const float rampDistance =
-        MAX_WHEEL_SPEED_MPS * MAX_WHEEL_SPEED_MPS /
-        MAX_WHEEL_ACCEL_MPS2;
+    if (pivotRequired) {
+        Serial.print("pivoting ");
+        Serial.print(angleDeg, 2);
+        Serial.print(" deg ");
+        Serial.print(" moving ");
+    } else {
+        Serial.print("moving both wheels ");
+    }
+    Serial.print(distanceFt, 2);
+    Serial.print(" ft at ");
+    Serial.print(speedFtps, 2);
+    Serial.println(" ft/s.");
+    const float pivotTravelM =
+        pivotRequired ? fabsf(pivotWheelDistanceM) : 0.0f;
     const float nominalDurationSeconds =
-        longestWheelTravel <= rampDistance
-            ? 2.0f * sqrtf(longestWheelTravel / MAX_WHEEL_ACCEL_MPS2)
-            : 2.0f * MAX_WHEEL_SPEED_MPS / MAX_WHEEL_ACCEL_MPS2 +
-                  (longestWheelTravel - rampDistance) / MAX_WHEEL_SPEED_MPS;
+        (pivotTravelM + fabsf(distanceM)) / moveSpeedMps;
     motionTimeoutMs = static_cast<uint32_t>(
         nominalDurationSeconds * 1000.0f * MOTION_TIMEOUT_FACTOR +
         static_cast<float>(MOTION_TIMEOUT_MARGIN_MS));
@@ -241,6 +264,9 @@ void mcBegin() {
 void mcProcessCanMessages() {
     CAN_message_t message;
     while (Can0.read(message)) {
+        if (!message.flags.extended) {
+            bmsProcessCanMessage(message);
+        }
         processStatusFrame(message);
     }
 }
@@ -261,8 +287,12 @@ bool mcSetWheelSpeeds(float leftSpeedMps, float rightSpeedMps) {
     manualLeftSpeedMps = leftSpeedMps;
     manualRightSpeedMps = rightSpeedMps;
     lastCommandMs = millis();
-    lastControlUpdateMs = lastCommandMs;
-    Serial.println("Test speed targets set; ramping wheel speeds.");
+    Serial.print("Test ERPM targets (left,right): ");
+    Serial.print(lroundf(motorErpmFromWheelSpeed(leftSpeedMps) *
+                         static_cast<float>(leftWheel.direction)));
+    Serial.print(',');
+    Serial.println(lroundf(motorErpmFromWheelSpeed(rightSpeedMps) *
+                           static_cast<float>(rightWheel.direction)));
     return true;
 }
 
@@ -270,39 +300,36 @@ void mcStop(const char *reason) {
     sendRpmCommand(leftWheel, 0.0f);
     sendRpmCommand(rightWheel, 0.0f);
     motionActive = false;
+    moveStage = MoveStage::None;
+    moveDistanceM = 0.0f;
     manualControlActive = false;
     manualLeftSpeedMps = 0.0f;
     manualRightSpeedMps = 0.0f;
-    leftWheel.commandedSpeedMps = 0.0f;
-    rightWheel.commandedSpeedMps = 0.0f;
-    movePathCommandedSpeedMps = 0.0f;
+    pendingMove.active = false;
     Serial.print("Stopped: ");
     Serial.println(reason);
 }
 
 void mcUpdate() {
     const uint32_t now = millis();
+    if (pendingMove.active && now - pendingMove.queuedAtMs >= pendingMove.waitMs) {
+        pendingMove.active = false;
+        mcBeginMove(pendingMove.distanceFt, pendingMove.angleDeg,
+                    pendingMove.speedFtps);
+    }
     if (manualControlActive) {
-        if (now - lastCommandMs >= CAN_COMMAND_PERIOD_MS) {
-            const float elapsedSeconds =
-                static_cast<float>(now - lastControlUpdateMs) / 1000.0f;
-            lastControlUpdateMs = now;
-            const float leftSpeed = slewSpeed(
-                leftWheel.commandedSpeedMps, manualLeftSpeedMps,
-                elapsedSeconds);
-            const float rightSpeed = slewSpeed(
-                rightWheel.commandedSpeedMps, manualRightSpeedMps,
-                elapsedSeconds);
-            sendRpmCommand(leftWheel, motorErpmFromWheelSpeed(leftSpeed));
-            sendRpmCommand(rightWheel, motorErpmFromWheelSpeed(rightSpeed));
-            lastCommandMs = now;
-            if (manualLeftSpeedMps == 0.0f &&
-                manualRightSpeedMps == 0.0f &&
-                fabsf(leftSpeed) <= STOP_SPEED_TOLERANCE_MPS &&
-                fabsf(rightSpeed) <= STOP_SPEED_TOLERANCE_MPS) {
-                mcStop("test ramp-down complete");
-            }
+        if (now - lastCommandMs < CAN_COMMAND_PERIOD_MS) {
+            return;
         }
+        if (manualLeftSpeedMps == 0.0f && manualRightSpeedMps == 0.0f) {
+            mcStop("test command set to zero");
+            return;
+        }
+        sendRpmCommand(
+            leftWheel, motorErpmFromWheelSpeed(manualLeftSpeedMps));
+        sendRpmCommand(
+            rightWheel, motorErpmFromWheelSpeed(manualRightSpeedMps));
+        lastCommandMs = now;
         return;
     }
     if (!motionActive) {
@@ -311,29 +338,31 @@ void mcUpdate() {
 
     leftWheel.complete = leftWheel.complete || wheelReachedTarget(leftWheel);
     rightWheel.complete = rightWheel.complete || wheelReachedTarget(rightWheel);
-    if (leftWheel.complete && rightWheel.complete) {
-        mcStop("distance and angle reached");
-        return;
-    }
     if (now - lastCommandMs < CAN_COMMAND_PERIOD_MS) {
         return;
     }
 
-    const float elapsedSeconds = static_cast<float>(now - lastControlUpdateMs) / 1000.0f;
-    lastControlUpdateMs = now;
-    
-    const float remainingPath = remainingMovePathM();
-    const float pathStoppingSpeed = sqrtf(2.0f * MAX_WHEEL_DECEL_MPS2 * remainingPath);
-    const float pathTargetSpeed = fminf(MAX_WHEEL_SPEED_MPS, pathStoppingSpeed);
-    
-    movePathCommandedSpeedMps = slewSpeed(movePathCommandedSpeedMps, pathTargetSpeed, elapsedSeconds);
-    const float leftSpeed = leftWheel.complete ? 0.0f : moveWheelSpeedTarget(leftWheel);
-    const float rightSpeed = rightWheel.complete ? 0.0f : moveWheelSpeedTarget(rightWheel);
-    const float leftCommand = slewSpeed(leftWheel.commandedSpeedMps, leftSpeed, elapsedSeconds);
-    const float rightCommand = slewSpeed(rightWheel.commandedSpeedMps, rightSpeed, elapsedSeconds);
-    
-    sendRpmCommand(leftWheel, motorErpmFromWheelSpeed(leftCommand));
-    sendRpmCommand(rightWheel, motorErpmFromWheelSpeed(rightCommand));
+    if (leftWheel.complete && rightWheel.complete) {
+        if (moveStage == MoveStage::Pivot) {
+            moveStage = MoveStage::Drive;
+            configureMoveTargets(moveDistanceM, moveDistanceM);
+        } else {
+            mcStop("individual wheel targets reached");
+            return;
+        }
+    }
+    if (leftWheel.complete && rightWheel.complete) {
+        mcStop("individual wheel targets reached");
+        return;
+    }
+    const float leftTargetSpeed =
+        leftWheel.complete ? 0.0f : moveWheelSpeedTarget(leftWheel);
+    const float rightTargetSpeed =
+        rightWheel.complete ? 0.0f : moveWheelSpeedTarget(rightWheel);
+    sendRpmCommand(
+        leftWheel, motorErpmFromWheelSpeed(leftTargetSpeed));
+    sendRpmCommand(
+        rightWheel, motorErpmFromWheelSpeed(rightTargetSpeed));
     lastCommandMs = now;
 }
 
